@@ -91,7 +91,7 @@ async function getJSON(url,opt,what){const c=new AbortController(),t=setTimeout(
   }finally{clearTimeout(t);}}
 
 async function overpass(arounds){
-  const body=arounds.flatMap(a=>['fuel:hvo100','fuel:HVO100'].map(k=>`nwr["amenity"="fuel"]["${k}"="yes"](around:${a});`)).join('');
+  const body=arounds.map(a=>`nwr["amenity"="fuel"][~"^fuel:.*(hvo|HVO|Hvo|xtl|XTL|Xtl)"~"^(yes|1|true)$"](around:${a});`).join('');
   const q=`[out:json][timeout:80];(${body});out center tags;`;
   let err;
   for(const u of OVERPASS){
