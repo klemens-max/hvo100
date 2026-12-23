@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="HVO100">
+<title>HVO100 Finder</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--fg:#17201a;--mut:#5d685f;--acc:#17663a;--line:#dde1da;--warn:#8a4b00}
+@media(prefers-color-scheme:dark){:root{--bg:#111512;--card:#1b211d;--fg:#eef2ee;--mut:#a3aea5;--acc:#3fa56b;--line:#2d352f;--warn:#ffb65c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 -apple-system,system-ui,sans-serif;padding:calc(env(safe-area-inset-top) + 12px) 16px 40px}
+h1{font-size:22px;margin:0 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+label{display:block;font-size:13px;color:var(--mut);margin:8px 0 4px}
+input,select{width:100%;font-size:16px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+input[type=checkbox]{width:auto;margin-right:8px}
+button,.btn{display:block;width:100%;margin-top:10px;padding:13px;border:0;border-radius:10px;background:var(--acc);color:#fff;font-size:16px;font-weight:600;text-align:center;text-decoration:none}
+button:disabled{opacity:.5}
+.sec{background:transparent;color:var(--acc);border:1px solid var(--acc)}
+#status{color:var(--mut);margin:8px 0}
+.tag{display:inline-block;font-size:12px;font-weight:700;color:var(--acc);border:1px solid var(--acc);border-radius:6px;padding:1px 6px;margin:0 4px 4px 0}
+.warn{color:var(--warn)}
+.mut{color:var(--mut);font-size:14px}
+.name{font-weight:700}
+</style>
+</head>
+<body>
+<h1>HVO100 Finder</h1>
+
+<div class="card">
+  <label for="place">Ort (leer = mein Standort per GPS)</label>
+  <input id="place" placeholder="z. B. Mallnitz">
+  <button id="near">Tankstellen in der Nähe suchen</button>
+  <label for="radius">Umkreis</label>
+  <select id="radius"><option value="10">10 km</option><option value="25" selected>25 km</option><option value="50">50 km</option><option value="100">100 km</option></select>
+</div>
+
+<div class="card">
+  <label for="from">Start (leer = mein Standort)</label>
+  <input id="from" placeholder="z. B. Stuttgart">
+  <label for="to">Ziel</label>
+  <input id="to" value="Mallnitz, Österreich">
+  <label for="range">Restreichweite in km (freiwillig)</label>
+  <input id="range" type="number" inputmode="numeric" placeholder="z. B. 300">
+  <label><input type="checkbox" id="spittal" checked>Über Spittal/Drau fahren (ohne Autoschleuse)</label>
+  <button id="route">Entlang der Strecke suchen</button>
+  <div class="mut">Höchstens 2 km Luftlinie neben der Route.</div>
+</div>
+
+<div id="status" role="status"></div>
+<div id="list"></div>
+<p class="mut">Daten: © OpenStreetMap-Mitwirkende. Nicht vollständig, keine Preise. Vor dem Tanken auf "HVO100" bzw. "XTL" an der Säule achten.</p>
+
+<script>
+const CORRIDOR=2000;
+const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function dist(a,b){const r=Math.PI/180,x=Math.sin((b[0]-a[0])*r/2),y=Math.sin((b[1]-a[1])*r/2);
+  return 12742*Math.asin(Math.sqrt(x*x+Math.cos(a[0]*r)*Math.cos(b[0]*r)*y*y));}
+
+// Abstand (km) Punkt zu Teilstück und Anteil entlang des Teilstücks
+function segment(p,a,b){const k=Math.cos(p[0]*Math.PI/180),
+  ax=(a[1]-p[1])*k,ay=a[0]-p[0],dx=(b[1]-a[1])*k,dy=b[0]-a[0],l=dx*dx+dy*dy,
+  t=l?Math.max(0,Math.min(1,-(ax*dx+ay*dy)/l)):0;
+  return {d:Math.hypot(ax+t*dx,ay+t*dy)*111.2,t};}
+
+// Route ausdünnen (Douglas-Peucker), Toleranz in km
+function simplify(pts,tol){const keep=new Set([0,pts.length-1]),stack=[[0,pts.length-1]];
+  while(stack.length){const [s,e]=stack.pop();let max=0,idx=0;
+    for(let i=s+1;i<e;i++){const d=segment(pts[i],pts[s],pts[e]).d;if(d>max){max=d;idx=i;}}
+    if(max>tol){keep.add(idx);stack.push([s,idx],[idx,e]);}}
+  return [...keep].sort((a,b)=>a-b).map(i=>pts[i]);}
+
+// Position entlang der Route in km und Abstand zur Route
+function project(p,line){let best={off:1e9,km:0},run=0;
+  for(let i=1;i<line.length;i++){const len=dist(line[i-1],line[i]),s=segment(p,line[i-1],line[i]);
+    if(s.d<best.off)best={off:s.d,km:run+s.t*len};run+=len;}
+  return best;}
+
+async function getJSON(url,opt){const c=new AbortController(),t=setTimeout(()=>c.abort(),90000);
+  try{const r=await fetch(url,{...opt,signal:c.signal});if(!r.ok)throw new Error('Serverfehler '+r.status);return await r.json();}
+  finally{clearTimeout(t);}}
+
+async function overpass(arounds){
+  const body=arounds.flatMap(a=>['fuel:hvo100','fuel:HVO100'].map(k=>`nwr["amenity"="fuel"]["${k}"="yes"](around:${a});`)).join('');
+  const q=`[out:json][timeout:80];(${body});out center tags;`;
+  let err;
+  for(const u of OVERPASS){
+    try{const j=await getJSON(u,{method:'POST',body:new URLSearchParams({data:q})});
+      if(j.remark&&/error|timed out/i.test(j.remark))throw new Error('Suche abgebrochen (Server überlastet)');
+      return j.elements.map(e=>({id:e.type+e.id,pos:[e.lat??e.center.lat,e.lon??e.center.lon],tags:e.tags||{}}));
+    }catch(e){err=e;}
+  }
+  throw err;
+}
+
+const position=()=>new Promise((ok,no)=>{
+  if(!navigator.geolocation)return no(new Error('Kein GPS verfügbar'));
+  navigator.geolocation.getCurrentPosition(p=>ok([p.coords.latitude,p.coords.longitude]),
+    ()=>no(new Error('Standort nicht freigegeben oder nicht gefunden')),{enableHighAccuracy:true,timeout:20000});});
+
+async function geocode(text){
+  const j=await getJSON('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(text));
+  if(!j.length)throw new Error('Ort nicht gefunden: '+text);
+  return [+j[0].lat,+j[0].lon];}
+
+const maps=p=>`https://www.google.com/maps/dir/?api=1&destination=${p[0]},${p[1]}&travelmode=driving`;
+
+function card(s,info,tags){
+  const t=s.tags,name=t.brand||t.name||t.operator||'Tankstelle';
+  const addr=[[t['addr:street'],t['addr:housenumber']].filter(Boolean).join(' '),[t['addr:postcode'],t['addr:city']].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  const h=parseFloat(String(t.maxheight||'').replace(',','.'));
+  return `<div class="card">${tags.map(x=>`<span class="tag">${esc(x)}</span>`).join('')}
+    <div class="name">${esc(name)}</div><div>${esc(info)}</div>
+    ${addr?`<div class="mut">${esc(addr)}</div>`:''}
+    ${t.opening_hours?`<div class="mut">Öffnungszeiten: ${esc(t.opening_hours)}</div>`:''}
+    ${h<2.7?`<div class="warn">Achtung: Höhe nur ${h} m, du brauchst 2,58 m!</div>`:''}
+    <a class="btn" href="${maps(s.pos)}" target="_blank" rel="noopener">In Google Maps öffnen</a></div>`;}
+
+async function run(job){
+  $('near').disabled=$('route').disabled=true;$('list').innerHTML='';
+  try{await job();}
+  catch(e){$('status').textContent='Fehler: '+(e.name==='AbortError'?'Zeitüberschreitung':e.message)+'. Bitte nochmal versuchen.';}
+  $('near').disabled=$('route').disabled=false;}
+
+$('near').onclick=()=>run(async()=>{
+  $('status').textContent='Suche Standort …';
+  const me=$('place').value.trim()?await geocode($('place').value.trim()):await position(),r=+$('radius').value;
+  $('status').textContent='Suche Tankstellen …';
+  const st=(await overpass([`${r*1000},${me[0]},${me[1]}`])).map(s=>({...s,d:dist(me,s.pos)})).sort((a,b)=>a.d-b.d);
+  $('status').textContent=st.length?`${st.length} Treffer im Umkreis von ${r} km`:'Nichts eingetragen. Größeren Umkreis wählen.';
+  $('list').innerHTML=st.map(s=>card(s,`${s.d.toFixed(1)} km Luftlinie`,[])).join('');
+});
+
+$('route').onclick=()=>run(async()=>{
+  $('status').textContent='Berechne Route …';
+  const from=$('from').value.trim()?await geocode($('from').value.trim()):await position();
+  const to=await geocode($('to').value.trim());
+  const via=$('spittal').checked&&/mallnitz/i.test($('to').value)?[[46.7970,13.4960]]:[];
+  const coords=[from,...via,to].map(p=>p[1]+','+p[0]).join(';');
+  const j=await getJSON(`https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true`);
+  if(j.code!=='Ok')throw new Error('Keine Route gefunden');
+  const rt=j.routes[0],train=rt.legs.some(l=>l.steps.some(s=>s.mode==='ferry'||s.mode==='train'));
+  const line=simplify(rt.geometry.coordinates.map(c=>[c[1],c[0]]),0.15),total=project(to,line).km;
+
+  $('status').textContent='Suche Tankstellen entlang der Strecke …';
+  const arounds=[];
+  for(let i=0;i<line.length-1;i+=80)arounds.push(CORRIDOR+','+line.slice(i,i+81).map(p=>p[0].toFixed(5)+','+p[1].toFixed(5)).join(','));
+  const found=new Map();
+  for(let i=0;i<arounds.length;i+=4)(await overpass(arounds.slice(i,i+4))).forEach(s=>found.set(s.id,s));
+  const st=[...found.values()].map(s=>({...s,...project(s.pos,line),goal:dist(to,s.pos)})).sort((a,b)=>a.km-b.km);
+
+  // Nächste HVO100-Tanke am Ziel, auch abseits der Strecke
+  let near=[];
+  for(const r of [10,30,80]){
+    near=(await overpass([`${r*1000},${to[0]},${to[1]}`])).map(s=>({...s,goal:dist(to,s.pos)})).sort((a,b)=>a.goal-b.goal);
+    if(near.length)break;}
+
+  const range=+$('range').value,lastReach=range?st.filter(s=>s.km<=range).pop():null;
+  let html='';
+  if(train)html+='<div class="card warn">Die Route enthält eine Fähre oder Autoschleuse. Vorher prüfen!</div>';
+  if(range&&range<total&&!lastReach)html+='<div class="card warn">Keine eingetragene HVO100-Tanke in deiner Restreichweite. Tank vorher normalen Diesel.</div>';
+  html+=near.length?'<h2>Am nächsten am Ziel</h2>'+card(near[0],`${near[0].goal.toFixed(1)} km Luftlinie vom Ziel`,['ZIELNÄHE']):'<div class="card warn">Im Umkreis von 80 km um das Ziel ist nichts eingetragen.</div>';
+  html+='<h2>Entlang der Strecke</h2>'+(st.length?st.map(s=>{
+    const tags=[];if(s===st[st.length-1])tags.push('LETZTE VOR DEM ZIEL');if(s===lastReach&&range<total)tags.push('SPÄTESTENS HIER');
+    return card(s,`bei km ${Math.round(s.km)} · ${s.off.toFixed(1)} km neben der Route`,tags);}).join(''):'<div class="card">Keine Treffer an der Strecke.</div>');
+  $('list').innerHTML=html;
+  $('status').textContent=`Route ca. ${Math.round(rt.distance/1000)} km, ${st.length} Treffer. Restreichweite zählt ohne Umwege, also Reserve lassen.`;
+});
+</script>
+</body>
+</html>
