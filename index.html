@@ -55,7 +55,7 @@ button:disabled{opacity:.5}
 
 <script>
 const CORRIDOR=2000;
-const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -81,16 +81,21 @@ function project(p,line){let best={off:1e9,km:0},run=0;
     if(s.d<best.off)best={off:s.d,km:run+s.t*len};run+=len;}
   return best;}
 
-async function getJSON(url,opt){const c=new AbortController(),t=setTimeout(()=>c.abort(),90000);
-  try{const r=await fetch(url,{...opt,signal:c.signal});if(!r.ok)throw new Error('Serverfehler '+r.status);return await r.json();}
-  finally{clearTimeout(t);}}
+async function getJSON(url,opt,what){const c=new AbortController(),t=setTimeout(()=>c.abort(),90000);
+  try{
+    let r;try{r=await fetch(url,{...opt,signal:c.signal});}
+    catch(e){if(e.name==='AbortError')throw e;throw new Error((what||'Server')+' nicht erreichbar (Netz oder Server)');}
+    const txt=await r.text();
+    if(!r.ok)throw new Error((what||'Server')+' meldet Fehler '+r.status);
+    try{return JSON.parse(txt);}catch(e){throw new Error((what||'Server')+' hat keine Daten geliefert (überlastet)');}
+  }finally{clearTimeout(t);}}
 
 async function overpass(arounds){
   const body=arounds.flatMap(a=>['fuel:hvo100','fuel:HVO100'].map(k=>`nwr["amenity"="fuel"]["${k}"="yes"](around:${a});`)).join('');
   const q=`[out:json][timeout:80];(${body});out center tags;`;
   let err;
   for(const u of OVERPASS){
-    try{const j=await getJSON(u,{method:'POST',body:new URLSearchParams({data:q})});
+    try{const j=await getJSON(u,{method:'POST',body:new URLSearchParams({data:q})},'Tankstellen-Datenbank');
       if(j.remark&&/error|timed out/i.test(j.remark))throw new Error('Suche abgebrochen (Server überlastet)');
       return j.elements.map(e=>({id:e.type+e.id,pos:[e.lat??e.center.lat,e.lon??e.center.lon],tags:e.tags||{}}));
     }catch(e){err=e;}
@@ -104,9 +109,13 @@ const position=()=>new Promise((ok,no)=>{
     ()=>no(new Error('Standort nicht freigegeben oder nicht gefunden')),{enableHighAccuracy:true,timeout:20000});});
 
 async function geocode(text){
-  const j=await getJSON('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(text));
-  if(!j.length)throw new Error('Ort nicht gefunden: '+text);
-  return [+j[0].lat,+j[0].lon];}
+  try{
+    const j=await getJSON('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(text),undefined,'Ortssuche');
+    if(j.length)return [+j[0].lat,+j[0].lon];
+  }catch(e){}
+  const j=await getJSON('https://photon.komoot.io/api/?limit=1&q='+encodeURIComponent(text),undefined,'Ortssuche');
+  if(!j.features||!j.features.length)throw new Error('Ort nicht gefunden: '+text);
+  const c=j.features[0].geometry.coordinates;return [c[1],c[0]];}
 
 const maps=p=>`https://www.google.com/maps/dir/?api=1&destination=${p[0]},${p[1]}&travelmode=driving`;
 
@@ -142,7 +151,7 @@ $('route').onclick=()=>run(async()=>{
   const to=await geocode($('to').value.trim());
   const via=$('spittal').checked&&/mallnitz/i.test($('to').value)?[[46.7970,13.4960]]:[];
   const coords=[from,...via,to].map(p=>p[1]+','+p[0]).join(';');
-  const j=await getJSON(`https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true`);
+  const j=await getJSON(`https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true`,undefined,'Routenberechnung');
   if(j.code!=='Ok')throw new Error('Keine Route gefunden');
   const rt=j.routes[0],train=rt.legs.some(l=>l.steps.some(s=>s.mode==='ferry'||s.mode==='train'));
   const line=simplify(rt.geometry.coordinates.map(c=>[c[1],c[0]]),0.15),total=project(to,line).km;
