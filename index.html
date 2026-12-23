@@ -24,6 +24,9 @@ button:disabled{opacity:.5}
 .warn{color:var(--warn)}
 .mut{color:var(--mut);font-size:14px}
 .name{font-weight:700}
+.fav{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line)}
+.fav button{width:auto;margin:0;padding:8px 12px;font-size:14px}
+h2{font-size:17px;margin:16px 0 8px}
 </style>
 </head>
 <body>
@@ -47,6 +50,18 @@ button:disabled{opacity:.5}
   <label><input type="checkbox" id="spittal" checked>Über Spittal/Drau fahren (ohne Autoschleuse)</label>
   <button id="route">Entlang der Strecke suchen</button>
   <div class="mut">Höchstens 2 km Luftlinie neben der Route.</div>
+</div>
+
+<div class="card">
+  <div class="name">Meine Tankstellen</div>
+  <div class="mut">Hier eingetragene Tankstellen erscheinen zusätzlich bei jeder Suche. Gespeichert wird nur auf diesem Handy.</div>
+  <div id="favlist"></div>
+  <label for="favname">Name</label>
+  <input id="favname" placeholder="z. B. AVIA Bad Herrenalb">
+  <label for="favaddr">Adresse</label>
+  <input id="favaddr" placeholder="Straße Nr., PLZ Ort">
+  <button id="favadd" class="sec">Zur Liste hinzufügen</button>
+  <div id="favmsg" class="mut" role="status"></div>
 </div>
 
 <div id="status" role="status"></div>
@@ -117,12 +132,41 @@ async function geocode(text){
   if(!j.features||!j.features.length)throw new Error('Ort nicht gefunden: '+text);
   const c=j.features[0].geometry.coordinates;return [c[1],c[0]];}
 
+// ---- Eigene Tankstellen (nur auf diesem Gerät gespeichert)
+const FAVKEY='hvo_favs';
+const FAV_DEFAULT=[{name:'AVIA Bad Herrenalb',addr:'Ettinger Str. 38, 76332 Bad Herrenalb'}];
+function loadFavs(){try{const v=localStorage.getItem(FAVKEY);if(v===null)return FAV_DEFAULT.map(f=>({...f}));
+  const a=JSON.parse(v);return Array.isArray(a)?a.filter(f=>f&&typeof f.name==='string'&&typeof f.addr==='string'):FAV_DEFAULT.map(f=>({...f}));}
+  catch(e){return FAV_DEFAULT.map(f=>({...f}));}}
+function saveFavs(a){try{localStorage.setItem(FAVKEY,JSON.stringify(a));}catch(e){}}
+let favs=loadFavs();
+function renderFavs(){
+  $('favlist').innerHTML=favs.length?favs.map((f,i)=>`<div class="fav"><div><div class="name">${esc(f.name)}</div><div class="mut">${esc(f.addr)}</div></div><button class="sec" data-del="${i}" aria-label="${esc(f.name)} entfernen">Entfernen</button></div>`).join(''):'<div class="mut">Noch keine eigenen Tankstellen.</div>';}
+$('favlist').onclick=e=>{const b=e.target.closest('[data-del]');if(!b)return;
+  favs.splice(+b.dataset.del,1);saveFavs(favs);renderFavs();$('favmsg').textContent='Entfernt.';};
+$('favadd').onclick=async()=>{
+  const name=$('favname').value.trim(),addr=$('favaddr').value.trim();
+  if(!name||!addr){$('favmsg').textContent='Bitte Name und Adresse eingeben.';return;}
+  $('favadd').disabled=true;$('favmsg').textContent='Suche Adresse …';
+  try{const pos=await geocode(addr);favs.push({name,addr,pos});saveFavs(favs);renderFavs();
+    $('favname').value=$('favaddr').value='';$('favmsg').textContent='Hinzugefügt.';}
+  catch(e){$('favmsg').textContent='Fehler: '+e.message+'. Adresse genauer eingeben.';}
+  $('favadd').disabled=false;};
+// Fehlende Koordinaten nachladen; scheitert eine Adresse, wird sie übersprungen
+async function favStations(){
+  let changed=false;
+  for(const f of favs){if(!f.pos){try{f.pos=await geocode(f.addr);changed=true;}catch(e){}}}
+  if(changed)saveFavs(favs);
+  return favs.filter(f=>f.pos).map((f,i)=>({id:'fav'+i,pos:f.pos,tags:{name:f.name,_addr:f.addr,_fav:'1'}}));}
+renderFavs();
+
 const maps=p=>`https://www.google.com/maps/dir/?api=1&destination=${p[0]},${p[1]}&travelmode=driving`;
 
 function card(s,info,tags){
   const t=s.tags,name=t.brand||t.name||t.operator||'Tankstelle';
-  const addr=[[t['addr:street'],t['addr:housenumber']].filter(Boolean).join(' '),[t['addr:postcode'],t['addr:city']].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  const addr=t._addr||[[t['addr:street'],t['addr:housenumber']].filter(Boolean).join(' '),[t['addr:postcode'],t['addr:city']].filter(Boolean).join(' ')].filter(Boolean).join(', ');
   const h=parseFloat(String(t.maxheight||'').replace(',','.'));
+  if(t._fav)tags=['EIGENER EINTRAG',...tags];
   return `<div class="card">${tags.map(x=>`<span class="tag">${esc(x)}</span>`).join('')}
     <div class="name">${esc(name)}</div><div>${esc(info)}</div>
     ${addr?`<div class="mut">${esc(addr)}</div>`:''}
@@ -140,7 +184,8 @@ $('near').onclick=()=>run(async()=>{
   $('status').textContent='Suche Standort …';
   const me=$('place').value.trim()?await geocode($('place').value.trim()):await position(),r=+$('radius').value;
   $('status').textContent='Suche Tankstellen …';
-  const st=(await overpass([`${r*1000},${me[0]},${me[1]}`])).map(s=>({...s,d:dist(me,s.pos)})).sort((a,b)=>a.d-b.d);
+  const mine=(await favStations()).filter(s=>dist(me,s.pos)<=r);
+  const st=[...(await overpass([`${r*1000},${me[0]},${me[1]}`])),...mine].map(s=>({...s,d:dist(me,s.pos)})).sort((a,b)=>a.d-b.d);
   $('status').textContent=st.length?`${st.length} Treffer im Umkreis von ${r} km`:'Nichts eingetragen. Größeren Umkreis wählen.';
   $('list').innerHTML=st.map(s=>card(s,`${s.d.toFixed(1)} km Luftlinie`,[])).join('');
 });
@@ -161,13 +206,15 @@ $('route').onclick=()=>run(async()=>{
   for(let i=0;i<line.length-1;i+=80)arounds.push(CORRIDOR+','+line.slice(i,i+81).map(p=>p[0].toFixed(5)+','+p[1].toFixed(5)).join(','));
   const found=new Map();
   for(let i=0;i<arounds.length;i+=4)(await overpass(arounds.slice(i,i+4))).forEach(s=>found.set(s.id,s));
-  const st=[...found.values()].map(s=>({...s,...project(s.pos,line),goal:dist(to,s.pos)})).sort((a,b)=>a.km-b.km);
+  const mine=await favStations();
+  const st=[...found.values(),...mine].map(s=>({...s,...project(s.pos,line),goal:dist(to,s.pos)})).filter(s=>!s.tags._fav||s.off<=CORRIDOR/1000).sort((a,b)=>a.km-b.km);
 
   // Nächste HVO100-Tanke am Ziel, auch abseits der Strecke
   let near=[];
   for(const r of [10,30,80]){
     near=(await overpass([`${r*1000},${to[0]},${to[1]}`])).map(s=>({...s,goal:dist(to,s.pos)})).sort((a,b)=>a.goal-b.goal);
     if(near.length)break;}
+  near=[...near,...mine.map(s=>({...s,goal:dist(to,s.pos)})).filter(s=>s.goal<=80)].sort((a,b)=>a.goal-b.goal);
 
   const range=+$('range').value,lastReach=range?st.filter(s=>s.km<=range).pop():null;
   let html='';
