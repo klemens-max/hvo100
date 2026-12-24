@@ -187,7 +187,7 @@ input[type=text]:focus,input[type=search]:focus{outline:2px solid var(--acc);out
 </div>
 
 <script>
-const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.openstreetmap.fr/api/interpreter'];
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>n.toFixed(1).replace('.',',');
@@ -232,7 +232,7 @@ function project(p,line){let best={off:1e9,km:0},run=0;
   return best;}
 
 // ---- Netz
-async function getJSON(url,opt,what){const c=new AbortController(),t=setTimeout(()=>c.abort(),90000);
+async function getJSON(url,opt,what,ms){const c=new AbortController(),t=setTimeout(()=>c.abort(),ms||90000);
   try{
     let r;try{r=await fetch(url,{...opt,signal:c.signal});}
     catch(e){if(e.name==='AbortError')throw e;throw new Error((what||'Server')+' nicht erreichbar (Netz oder Server)');}
@@ -241,15 +241,20 @@ async function getJSON(url,opt,what){const c=new AbortController(),t=setTimeout(
     try{return JSON.parse(txt);}catch(e){throw new Error((what||'Server')+' hat keine Daten geliefert (überlastet)');}
   }finally{clearTimeout(t);}}
 
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function overpass(arounds){
   const body=arounds.map(a=>`nwr["amenity"="fuel"][~"^fuel:.*(hvo|HVO|Hvo|xtl|XTL|Xtl)"~"^(yes|1|true)$"](around:${a});`).join('');
-  const q=`[out:json][timeout:80];(${body});out center tags;`;
+  const q=`[out:json][timeout:40];(${body});out center tags;`;
   let err;
-  for(const u of OVERPASS){
-    try{const j=await getJSON(u,{method:'POST',body:new URLSearchParams({data:q})},'Tankstellen-Datenbank');
-      if(j.remark&&/error|timed out/i.test(j.remark))throw new Error('Suche abgebrochen (Server überlastet)');
-      return j.elements.map(e=>({id:e.type+e.id,pos:[e.lat??e.center.lat,e.lon??e.center.lon],tags:e.tags||{}}));
-    }catch(e){err=e;}
+  // Zwei Durchgänge über alle Server, damit ein kurzer Ausfall nicht gleich abbricht
+  for(let round=0;round<2;round++){
+    for(const u of OVERPASS){
+      try{const j=await getJSON(u,{method:'POST',body:new URLSearchParams({data:q})},'Tankstellen-Datenbank',50000);
+        if(j.remark&&/error|timed out/i.test(j.remark))throw new Error('Suche abgebrochen (Server überlastet)');
+        return j.elements.map(e=>({id:e.type+e.id,pos:[e.lat??e.center.lat,e.lon??e.center.lon],tags:e.tags||{}}));
+      }catch(e){err=e;}
+    }
+    if(round===0){setStatus('Die Server sind ausgelastet. Neuer Versuch …',true);await wait(3000);}
   }
   throw err;
 }
